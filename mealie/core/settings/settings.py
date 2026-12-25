@@ -531,6 +531,15 @@ class AppSettings(AppLoggingSettings):
         return self.REVERSE_PROXY_AUTH_FEATURE.enabled
 
     # ===============================================
+    # Recipe Search
+
+    SPEIR_URL: str | None = None
+    """Speir server for recipe searches (e.g. ``http://speir:9200``). Unset, searches use the database."""
+
+    SPEIR_USERNAME: str = "elastic"
+    SPEIR_PASSWORD: MaskedNoneString = None
+
+    # ===============================================
     # Scraper Configuration
 
     SCRAPER_PROXY_URL: str | None = None
@@ -552,10 +561,10 @@ class AppSettings(AppLoggingSettings):
     SCRAPER_FLARESOLVERR_TIMEOUT: int = 60
     """Maximum seconds FlareSolverr may spend solving a single challenge before giving up."""
 
-    @field_validator("SCRAPER_PROXY_URL", "SCRAPER_FLARESOLVERR_URL")
+    @field_validator("SCRAPER_PROXY_URL", "SCRAPER_FLARESOLVERR_URL", "SPEIR_URL")
     @classmethod
     def validate_scraper_url(cls, v: str | None, info) -> str | None:
-        """Fail fast at startup if a scraper URL is set but malformed (e.g. missing the scheme)."""
+        """Fail fast at startup if a URL is set but malformed (e.g. missing the scheme)."""
         if not v:
             return v
 

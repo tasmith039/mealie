@@ -1,6 +1,8 @@
+import json
 import re as re
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
+from math import ceil
 from typing import Self
 from uuid import UUID
 
@@ -9,6 +11,8 @@ from fastapi import HTTPException
 from humps import decamelize
 from pydantic import UUID4
 from slugify import slugify
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
 
 from mealie.db.models.household import Household, HouseholdToRecipe
@@ -26,6 +30,7 @@ from mealie.schema.recipe.recipe import RecipeDraft, RecipePagination, RecipeSum
 from mealie.schema.recipe.recipe_suggestion import RecipeSuggestionQuery
 from mealie.schema.response.pagination import PaginationQuery
 from mealie.services.query_filter.builder import QueryFilterBuilder
+from mealie.services.search import get_recipe_indexer
 
 from ..db.models._model_base import SqlAlchemyBase
 from ._recipe_suggestions import RecipeSuggestionMixin
@@ -389,6 +394,21 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
     ) -> RecipePagination:
         # Copy this, because calling methods (e.g. tests) might rely on it not getting mutated
         pagination_result = pagination.model_copy()
+
+        only_search = not (
+            cookbook
+            or categories
+            or tags
+            or tools
+            or foods
+            or households
+            or pagination_result.query_filter
+            or extra_filter is not None
+            or self.household_id
+        )
+        if search and only_search and (page := self._search_page(search, pagination_result)):
+            return page
+
         q = sa.select(self.model).filter(self.model.household_id.is_not(None))
 
         fltr = self._filter_builder()
@@ -421,7 +441,7 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
             )
             q = q.filter(*filters)
         if search:
-            q = self.add_search_to_query(q, self.schema, search)
+            q = self._add_indexed_search(q, search)
 
         if not pagination_result.order_by and not search:
             # default ordering if not searching
@@ -453,6 +473,59 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
             total_pages=total_pages,
             items=items,
         )
+
+    def _search_page(self, search: str, pagination: PaginationQuery) -> RecipePagination | None:
+        """
+        A page of a search without other filters, which the search index can count and page by itself.
+        None if there is no index, or if it can't answer.
+        """
+        indexer = get_recipe_indexer()
+        if indexer is None or pagination.per_page < 1 or pagination.page == -1:
+            return None
+
+        page = max(pagination.page, 1)
+        result = indexer.search_page(search, self.group_id, (page - 1) * pagination.per_page, pagination.per_page)
+        if result is None:
+            return None
+
+        ids, total = result
+        # The index decides the order, but the database still decides which recipes this repo can see
+        q = (
+            sa.select(self.model)
+            .filter(self.model.household_id.is_not(None), self.model.id.in_(ids))
+            .filter_by(**self._filter_builder())
+            .options(*RecipeSummary.loader_options())
+        )
+        found = {recipe.id: recipe for recipe in self.session.execute(q).scalars().unique()} if ids else {}
+        return RecipePagination(
+            page=page,
+            per_page=pagination.per_page,
+            total=total,
+            total_pages=ceil(total / pagination.per_page),
+            items=[RecipeSummary.model_validate(found[id_]) for id_ in ids if id_ in found],
+        )
+
+    def _add_indexed_search(self, query: sa.Select, search: str) -> sa.Select:
+        """Limits and orders the query by the matches of the search index, or by a database search without one."""
+
+        indexer = get_recipe_indexer()
+        ids = indexer.search_all(search, self.group_id) if indexer else None
+        if ids is None:
+            return self.add_search_to_query(query, self.schema, search)
+
+        # One parameter for all ids: a search can match more recipes than a query accepts parameters
+        id_column = sa.column("id", self.model.id.type)
+        position: sa.ColumnElement
+        if self.session.get_bind().name == "postgresql":
+            values = sa.bindparam("search_ids", [str(id_) for id_ in ids], type_=ARRAY(PG_UUID(as_uuid=False)))
+            matches = sa.func.unnest(values).table_valued(id_column, with_ordinality="position").render_derived()
+            match_id, position = matches.c.id, matches.c.position
+        else:
+            values = sa.bindparam("search_ids", json.dumps([id_.hex for id_ in ids]), type_=sa.String)
+            matches = sa.func.json_each(values).table_valued("key", "value")
+            match_id, position = matches.c.value, matches.c.key
+
+        return query.join(matches, match_id == self.model.id).order_by(position)
 
     @staticmethod
     def _recipes_using_foods(foods: Sequence[UUID4 | str]) -> sa.ColumnElement:

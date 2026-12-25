@@ -181,6 +181,16 @@ Recipe import can also transcribe a video's audio with AI (e.g. to import a reci
 |-------------------------------------------------------------------------|:-----------:|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | YTDLP_COOKIEFILE | None | Cookiefile for yt-dlp to use when downloading a video, needed for content that requires sign-in |
 
+### Recipe Search
+
+By default, Mealie searches recipes in its own database. With a large collection, it can send recipe searches to [Speir](https://github.com/tasmith039/speir), a small search server, instead. Mealie builds the index at startup and keeps it up to date. If Speir does not answer, Mealie searches its database.
+
+| Variables                                         | Default | Description                                                          |
+| ------------------------------------------------- | :-----: | -------------------------------------------------------------------- |
+| SPEIR_URL                                         |  None   | URL of the Speir server (e.g. `http://speir:9200`). Unset disables it |
+| SPEIR_USERNAME                                    | elastic | Used only with SPEIR_PASSWORD                                        |
+| SPEIR_PASSWORD<super>[&dagger;][secrets]</super> |  None   | Password of the Speir server, if it has one                          |
+
 ### Recipe Scraper
 
 When you import a recipe from a URL, Mealie fetches the page (and its image) before parsing it. Many

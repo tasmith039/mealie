@@ -10,6 +10,7 @@ from mealie.core.settings.static import APP_VERSION
 from mealie.services._base_service import BaseService
 from mealie.services.backups_v2.alchemy_exporter import AlchemyExporter
 from mealie.services.backups_v2.backup_file import BackupFile
+from mealie.services.search import get_recipe_indexer
 
 
 class BackupSchemaMismatch(Exception): ...
@@ -130,4 +131,6 @@ class BackupV2(BaseService):
             self.logger.info("restoring data directory")
             self._copy_data(contents.data_directory)
             self.logger.info("data directory restored successfully")
+        if recipe_indexer := get_recipe_indexer():
+            recipe_indexer.rebuild_after_restore()
         self.logger.info("backup restore complete")

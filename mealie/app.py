@@ -27,6 +27,7 @@ from mealie.routes import router, spa, utility_routes
 from mealie.routes.handlers import register_debug_handler
 from mealie.routes.media import media_router
 from mealie.services.scheduler import SchedulerRegistry, SchedulerService, tasks
+from mealie.services.search import get_recipe_indexer
 
 settings = get_app_settings()
 
@@ -69,6 +70,9 @@ async def lifespan_fn(_: FastAPI) -> AsyncGenerator[None]:
     logger.info("end: database initialization")
 
     await start_scheduler()
+
+    if recipe_indexer := get_recipe_indexer():
+        recipe_indexer.start()
 
     logger.info("-----SYSTEM STARTUP-----")
     logger.info("------APP SETTINGS------")
