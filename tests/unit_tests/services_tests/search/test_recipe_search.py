@@ -9,22 +9,25 @@ import json
 import os
 import time
 from collections.abc import Generator
-from uuid import uuid4
+from unittest.mock import Mock
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import sqlalchemy as sa
 
 from mealie.db.models.recipe.recipe import RecipeModel
+from mealie.db.models.users.users import User
 from mealie.repos import repository_recipes
 from mealie.repos.all_repositories import get_repositories
 from mealie.schema.cookbook.cookbook import CookBookCreate, CookBookSave
-from mealie.schema.recipe import RecipeIngredient, TagSave
+from mealie.schema.recipe import CategorySave, RecipeIngredient, TagSave, ToolSave
 from mealie.schema.recipe.recipe import RecipeDraft, RecipeOut
 from mealie.schema.response import PaginationQuery
 from mealie.services.search import indexer as indexer_module
 from mealie.services.search import recipe_index
 from mealie.services.search.client import SearchUnavailable, SpeirClient
+from mealie.services.search.filters import translate
 from mealie.services.search.indexer import RecipeIndexer
 from tests.utils.factories import random_string
 from tests.utils.fixture_schemas import TestUser
@@ -67,6 +70,11 @@ def create(user: TestUser, name: str, *ingredients: str, **data) -> RecipeOut:
             **data,
         )
     )
+
+
+def index_record(user: TestUser, name: str) -> dict:
+    group_id, user_id = UUID(str(user.group_id)), UUID(str(user.user_id))
+    return recipe_index.to_record(group_id, user_id, None, name, None, [], recipe_index.Organizers())
 
 
 def names(user: TestUser, search: str, per_page: int = 50, page: int = 1, **kwargs) -> list[str | None]:
@@ -268,6 +276,181 @@ def test_filters_give_the_same_recipes_as_sql(speir: RecipeIndexer, unique_user:
     assert (result.total, result.total_pages, len(result.items)) == (10, 3, 4)
 
 
+FILTERS = [
+    "tags.id IN [{a}]",
+    "tags.id IN [{a}, {b}]",
+    "tags.id CONTAINS ALL [{a}, {b}]",
+    "tags.id CONTAINS ALL [{a}]",
+    "tags.id NOT IN [{a}]",
+    "tags.id = {a}",
+    "tags.id <> {a}",
+    "tags.name IN [{a_name}]",
+    "tags.name CONTAINS ALL [{a_name}, {b_name}]",
+    "tags.name LIKE {like}",
+    "tags.name NOT LIKE {like}",
+    "tags.name IN [{none}]",
+    "tags.name NOT IN [{none}]",
+    "tags.slug = {b_slug}",
+    "tags.id IS NULL",
+    "recipe_category.id IN [{c}]",
+    "recipeCategory.id NOT IN [{c}]",
+    "tools.id CONTAINS ALL [{t}]",
+    "household_id = {h}",
+    "household_id IN [{h}]",
+    "household_id NOT IN [{h}]",
+    "(tags.id IN [{a}]) AND (recipe_category.id IN [{c}])",
+    "tags.id IN [{a}] OR recipe_category.id IN [{c}] AND tools.id IN [{t}]",
+    "tags.id IN [{a}] AND recipe_category.id IN [{c}] OR tools.id IN [{t}]",
+    "tags.id IN [{b}] AND (recipe_category.id IN [{c}] OR tools.id NOT IN [{t}])",
+    "((tags.id IN [{a}]) OR ((tools.id IN [{t}]) AND tags.id NOT IN [{b}])) AND household_id = {h}",
+]
+DATABASE_FILTERS = [
+    "name <> {none}",
+    'tags.id IN [{a}] AND created_at > "2020-01-01"',
+    "rating IS NULL AND tags.id IN [{a}]",
+    "household.name <> {none}",
+]
+
+
+@pytest.fixture()
+def bisques(speir: RecipeIndexer, unique_user: TestUser) -> dict[str, str]:
+    """16 recipes, one for each combination of two tags, a category and a tool"""
+    repos, group_id = unique_user.repos, unique_user.group_id
+    prefix = random_string()
+    a, b = (repos.tags.create(TagSave(name=f"{prefix} {n}", slug=f"{prefix}-{n}", group_id=group_id)) for n in "ab")
+    category = repos.categories.create(CategorySave(name=random_string(), group_id=group_id))
+    tool = repos.tools.create(ToolSave(name=random_string(), group_id=group_id))
+    for i in range(16):
+        create(
+            unique_user,
+            f"{prefix} {i}",
+            tags=[tag for bit, tag in ((1, a), (2, b)) if i & bit],
+            recipe_category=[category] if i & 4 else [],
+            tools=[tool] if i & 8 else [],
+        )
+    drain(speir)
+    values = {
+        "a": a.id,
+        "b": b.id,
+        "c": category.id,
+        "t": tool.id,
+        "h": unique_user.household_id,
+        "a_name": a.name.upper(),
+        "b_name": b.name,
+        "b_slug": b.slug,
+        "like": f"{prefix}%",
+        "none": random_string(),
+    }
+    return {"word": prefix} | {key: f'"{value}"' for key, value in values.items()}
+
+
+@pytest.mark.parametrize("query_filter", FILTERS + DATABASE_FILTERS)
+def test_filters_equal_the_database(
+    speir: RecipeIndexer,
+    unique_user: TestUser,
+    bisques: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    query_filter: str,
+):
+    query_filter = query_filter.format(**bisques)
+    everything = {f"{bisques['word']} {i}" for i in range(16)}
+    query = PaginationQuery(page=1, per_page=-1, query_filter=query_filter)
+    expected = {recipe.name for recipe in unique_user.repos.recipes.page_all(query).items} & everything
+    assert expected or "NULL" in query_filter or bisques["none"] in query_filter or "NOT" in query_filter
+
+    indexed = query_filter in [f.format(**bisques) for f in FILTERS]
+    assert (translate(query_filter, unique_user.repos.session) is not None) is indexed
+    if indexed:
+        # The index does all the work, so the database search has nothing to do
+        monkeypatch.setattr(speir, "search_all", Mock(side_effect=AssertionError))
+    result = names(unique_user, bisques["word"], query_filter=query_filter)
+    assert len(result) == len(set(result))
+    assert set(result) == expected
+
+
+@pytest.mark.parametrize("query_filter", ["nope = 1", "tags.id IN [", 'tags.id = "x"', "()", "tags.nope = 1", "a b"])
+def test_invalid_filters_do_the_same_as_in_the_database(speir: RecipeIndexer, unique_user: TestUser, query_filter: str):
+    def outcome(search: str | None) -> tuple[type, int | None]:
+        try:
+            query = PaginationQuery(page=1, per_page=5, query_filter=query_filter)
+            return type(unique_user.repos.recipes.page_all(query, search=search)), None
+        except Exception as e:
+            return type(e), getattr(e, "status_code", None)
+
+    assert translate(query_filter, unique_user.repos.session) is None
+    assert outcome("soup") == outcome(None)
+
+
+@pytest.mark.parametrize("require_all", [True, False])
+def test_organizer_parameters(
+    speir: RecipeIndexer, unique_user: TestUser, bisques: dict[str, str], monkeypatch: pytest.MonkeyPatch, require_all
+):
+    a, b, c, t, h = (UUID(bisques[key].strip('"')) for key in "abcth")
+    word = bisques["word"]
+    monkeypatch.setattr(speir, "search_all", Mock(side_effect=AssertionError))
+    both = names(unique_user, word, tags=[a, b], require_all_tags=require_all)
+    assert set(both) == {f"{word} {i}" for i in range(16) if (i & 3 == 3 if require_all else i & 3)}
+    many = names(unique_user, word, tags=[a], categories=[c], tools=[t], households=[h])
+    assert set(many) == {f"{word} 13", f"{word} 15"}
+    assert names(unique_user, word, households=[uuid4()]) == []
+
+
+def test_filter_does_not_make_words_a_typo(speir: RecipeIndexer, unique_user: TestUser):
+    tag = unique_user.repos.tags.create(TagSave(name=random_string(), group_id=unique_user.group_id))
+    for i in range(10):
+        create(unique_user, f"Walnut {i}", tags=[tag] if i < 2 else [])
+    create(unique_user, "Walnud", tags=[tag])
+    drain(speir)
+    assert set(names(unique_user, "walnut", tags=[tag.id])) == {"Walnut 0", "Walnut 1"}
+    assert set(names(unique_user, "walnut", tags=[tag.id], extra_filter=sa.true())) == {"Walnut 0", "Walnut 1"}
+
+
+def test_household_filter_follows_the_user(speir: RecipeIndexer, unique_user: TestUser, h2_user: TestUser):
+    name = random_string()
+    create(h2_user, name)
+    drain(speir)
+    session = unique_user.repos.session
+    old, new = UUID(str(h2_user.household_id)), UUID(str(unique_user.household_id))
+    recipes = get_repositories(session, group_id=unique_user.repos.group_id, household_id=None).recipes
+
+    def found(household: UUID) -> list[str | None]:
+        page = recipes.page_all(PaginationQuery(page=1, per_page=5), search=name, households=[household])
+        return [recipe.name for recipe in page.items]
+
+    assert (found(old), found(new)) == ([name], [])
+    try:
+        session.execute(sa.update(User).where(User.id == h2_user.user_id).values(household_id=new))
+        session.commit()
+        assert (found(old), found(new)) == ([], [name])
+    finally:
+        session.execute(sa.update(User).where(User.id == h2_user.user_id).values(household_id=old))
+        session.commit()
+
+
+def test_merged_tags_are_indexed_again(speir: RecipeIndexer, unique_user: TestUser):
+    repos = unique_user.repos
+    old, new = (repos.tags.create(TagSave(name=random_string(), group_id=unique_user.group_id)) for _ in range(2))
+    recipe = create(unique_user, random_string(), tags=[old])
+    drain(speir)
+    assert names(unique_user, recipe.name, tags=[new.id]) == []
+
+    repos.tags.merge(old.id, new.id)
+    drain(speir)
+    speir._run_once()
+    speir.client.refresh(recipe_index.INDEX)
+    assert names(unique_user, recipe.name, tags=[new.id]) == [recipe.name]
+
+
+def test_first_compare_deletes_the_old_index(speir: RecipeIndexer, monkeypatch: pytest.MonkeyPatch):
+    old = f"{recipe_index.INDEX}-old"
+    monkeypatch.setattr(recipe_index, "OLD_INDEXES", [old, f"{old}-missing"])
+    speir.client.create_index(old, recipe_index.MAPPING)
+    speir._compared = False
+    speir.compare()
+    assert not speir.client.index_exists(old)
+    assert speir.ready
+
+
 def test_pages_have_each_recipe_once(speir: RecipeIndexer, unique_user: TestUser):
     for _ in range(25):
         create(unique_user, "Plain Porridge")
@@ -290,7 +473,7 @@ def test_other_groups_are_never_visible(speir: RecipeIndexer, unique_user: TestU
     assert names(unique_user, name) == []
 
     # Also when the index has the wrong group
-    record = recipe_index.to_record(unique_user.group_id, None, name, None, [])  # type: ignore[arg-type]
+    record = index_record(unique_user, name)
     speir.client.bulk(recipe_index.INDEX, {str(recipe.id): record}, [])
     speir.client.refresh(recipe_index.INDEX)
     assert speir.search_all(name, unique_user.group_id) == [recipe.id]
@@ -325,7 +508,7 @@ def test_compare_repairs_the_index(speir: RecipeIndexer, unique_user: TestUser):
     session.execute(sa.update(RecipeModel).where(RecipeModel.id == changed.id).values(name="New Stew"))
     speir.client.bulk(recipe_index.INDEX, {}, [str(deleted.id)])
     ghost = uuid4()
-    record = recipe_index.to_record(unique_user.repos.group_id, None, "Ghost Goulash", None, [])  # type: ignore[arg-type]
+    record = index_record(unique_user, "Ghost Goulash")
     speir.client.bulk(recipe_index.INDEX, {str(ghost): record}, [])
     session.commit()
 

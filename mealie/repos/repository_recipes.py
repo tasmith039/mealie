@@ -31,6 +31,7 @@ from mealie.schema.recipe.recipe_suggestion import RecipeSuggestionQuery
 from mealie.schema.response.pagination import PaginationQuery
 from mealie.services.query_filter.builder import QueryFilterBuilder
 from mealie.services.search import get_recipe_indexer
+from mealie.services.search.filters import IndexQuery, household_filters, organizer_filters, translate
 
 from ..db.models._model_base import SqlAlchemyBase
 from ._recipe_suggestions import RecipeSuggestionMixin
@@ -395,20 +396,6 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
         # Copy this, because calling methods (e.g. tests) might rely on it not getting mutated
         pagination_result = pagination.model_copy()
 
-        only_search = not (
-            cookbook
-            or categories
-            or tags
-            or tools
-            or foods
-            or households
-            or pagination_result.query_filter
-            or extra_filter is not None
-            or self.household_id
-        )
-        if search and only_search and (page := self._search_page(search, pagination_result)):
-            return page
-
         q = sa.select(self.model).filter(self.model.household_id.is_not(None))
 
         fltr = self._filter_builder()
@@ -419,6 +406,7 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
         # Checked before the cookbook's own filter is added: only that one may use last_made without a user
         self._validate_last_made_query(pagination_result)
 
+        category_ids = tag_ids = tool_ids = household_ids = None
         if cookbook:
             pagination_result.query_filter = QueryFilterBuilder.combine_filters(
                 pagination_result.query_filter, cookbook.query_filter_string
@@ -441,7 +429,23 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
             )
             q = q.filter(*filters)
         if search:
-            q = self._add_indexed_search(q, search)
+            index_filters, complete = self._index_filters(
+                pagination_result.query_filter,
+                [
+                    *organizer_filters("category_ids", category_ids, require_all_categories),
+                    *organizer_filters("tag_ids", tag_ids, require_all_tags),
+                    *organizer_filters("tool_ids", tool_ids, require_all_tools),
+                    *household_filters(household_ids, self.session),
+                ],
+            )
+            if (
+                complete
+                and (cookbook or not foods)
+                and extra_filter is None
+                and (page := self._search_page(search, pagination_result, index_filters))
+            ):
+                return page
+            q = self._add_indexed_search(q, search, index_filters)
 
         if not pagination_result.order_by and not search:
             # default ordering if not searching
@@ -474,9 +478,24 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
             items=items,
         )
 
-    def _search_page(self, search: str, pagination: PaginationQuery) -> RecipePagination | None:
+    def _index_filters(self, query_filter: str | None, filters: list[IndexQuery]) -> tuple[list[IndexQuery], bool]:
+        """The filters that the search index can apply, and whether that includes the query filter."""
+
+        if get_recipe_indexer() is None:
+            return [], False
+        if self.household_id:
+            filters = [*filters, *household_filters([self.household_id], self.session)]
+        if not query_filter:
+            return filters, True
+        if translated := translate(query_filter, self.session):
+            return [*filters, translated], True
+        return filters, False
+
+    def _search_page(
+        self, search: str, pagination: PaginationQuery, filters: list[IndexQuery]
+    ) -> RecipePagination | None:
         """
-        A page of a search without other filters, which the search index can count and page by itself.
+        A page of a search that the search index can filter, count and page by itself.
         None if there is no index, or if it can't answer.
         """
         indexer = get_recipe_indexer()
@@ -484,7 +503,8 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
             return None
 
         page = max(pagination.page, 1)
-        result = indexer.search_page(search, self.group_id, (page - 1) * pagination.per_page, pagination.per_page)
+        offset = (page - 1) * pagination.per_page
+        result = indexer.search_page(search, self.group_id, offset, pagination.per_page, filters)
         if result is None:
             return None
 
@@ -505,11 +525,14 @@ class RepositoryRecipes(RecipeSuggestionMixin, HouseholdRepositoryGeneric[Recipe
             items=[RecipeSummary.model_validate(found[id_]) for id_ in ids if id_ in found],
         )
 
-    def _add_indexed_search(self, query: sa.Select, search: str) -> sa.Select:
-        """Limits and orders the query by the matches of the search index, or by a database search without one."""
+    def _add_indexed_search(self, query: sa.Select, search: str, filters: list[IndexQuery]) -> sa.Select:
+        """
+        Limits and orders the query by the matches of the search index, or by a database search without one.
+        The query still needs its own filters: the ones for the index only make the list of matches shorter.
+        """
 
         indexer = get_recipe_indexer()
-        ids = indexer.search_all(search, self.group_id) if indexer else None
+        ids = indexer.search_all(search, self.group_id, filters) if indexer else None
         if ids is None:
             return self.add_search_to_query(query, self.schema, search)
 

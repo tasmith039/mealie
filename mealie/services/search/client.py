@@ -60,6 +60,11 @@ class SpeirClient:
             return
         self._json(response)
 
+    def delete_index(self, index: str) -> None:
+        response = self._request("DELETE", f"/{index}")
+        if response.status_code != 404:
+            self._json(response)
+
     def refresh(self, index: str) -> None:
         self._json(self._request("POST", f"/{index}/_refresh"))
 

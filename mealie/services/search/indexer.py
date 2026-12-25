@@ -9,17 +9,24 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy import event
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import ORMExecuteState, Session
 
 from mealie.db.db_setup import session_context
+from mealie.db.models.recipe.category import recipes_to_categories
 from mealie.db.models.recipe.ingredient import RecipeIngredientModel
 from mealie.db.models.recipe.recipe import RecipeModel
+from mealie.db.models.recipe.tag import recipes_to_tags
+from mealie.db.models.recipe.tool import recipes_to_tools
 from mealie.services._base_service import BaseService
 
 from . import recipe_index
 from .client import IndexMissing, SearchUnavailable, SpeirClient
+from .filters import IndexQuery
+from .recipe_index import Organizers
 
 _CHANGED = "search_changed_recipes"
+_COMPARE = "search_compare_recipes"
+_ORGANIZER_TABLES = (recipes_to_tags, recipes_to_categories, recipes_to_tools)
 
 
 class RecipeIndexer(BaseService):
@@ -53,7 +60,7 @@ class RecipeIndexer(BaseService):
         return self._compared and time.monotonic() >= self._skip_until
 
     def search_page(
-        self, search: str, group_id: UUID | str | None, offset: int, limit: int
+        self, search: str, group_id: UUID | str | None, offset: int, limit: int, filters: list[IndexQuery]
     ) -> tuple[list[UUID], int] | None:
         """One page of recipe ids, best match first, and the total. None means that the caller must use SQL."""
 
@@ -64,13 +71,15 @@ class RecipeIndexer(BaseService):
 
         body = {"from": offset, "size": limit, "_source": False, "track_total_hits": True}
         try:
-            hits = self._search_exact_then_fuzzy(queries, body)[1]
+            hits = self._search_exact_then_fuzzy(queries, body, filters)[1]
         except SearchUnavailable as e:
             self._failed(e)
             return None
         return [UUID(hit["_id"]) for hit in hits["hits"]], hits["total"]["value"]
 
-    def search_all(self, search: str, group_id: UUID | str | None) -> list[UUID] | None:
+    def search_all(
+        self, search: str, group_id: UUID | str | None, filters: list[IndexQuery] | None = None
+    ) -> list[UUID] | None:
         """All matching recipe ids, best match first. None means that the caller must use SQL."""
 
         if not self.ready or (queries := recipe_index.build_queries(search, group_id)) is None:
@@ -83,7 +92,7 @@ class RecipeIndexer(BaseService):
             "sort": ["_score", {"_doc": "asc"}],
         }
         try:
-            query, page = self._search_exact_then_fuzzy(queries, body)
+            query, page = self._search_exact_then_fuzzy(queries, body, filters or [])
             hits = page["hits"]
             while len(page["hits"]) == recipe_index.MAX_WINDOW:
                 body["search_after"] = page["hits"][-1]["sort"]
@@ -95,10 +104,17 @@ class RecipeIndexer(BaseService):
         # An edit between two pages can move a recipe, so the same id can come back twice
         return list(dict.fromkeys(UUID(hit["_id"]) for hit in hits))
 
-    def _search_exact_then_fuzzy(self, queries: tuple[dict, dict], body: dict) -> tuple[dict, dict]:
-        exact, fuzzy = queries
+    def _search_exact_then_fuzzy(
+        self, queries: tuple[dict, dict], body: dict, filters: list[IndexQuery]
+    ) -> tuple[dict, dict]:
+        exact, fuzzy = (recipe_index.with_filters(query, filters) for query in queries)
         hits = self.client.search(recipe_index.INDEX, {**body, "query": exact})
-        if hits["total"]["value"] >= recipe_index.FUZZY_BELOW:
+        found = hits["total"]["value"]
+        if found < recipe_index.FUZZY_BELOW and filters:
+            # Words that many recipes have are not a typo, also if few of those recipes pass the filters
+            count = {"size": 0, "track_total_hits": recipe_index.FUZZY_BELOW, "query": queries[0]}
+            found = self.client.search(recipe_index.INDEX, count)["total"]["value"]
+        if found >= recipe_index.FUZZY_BELOW:
             return exact, hits
         return fuzzy, self.client.search(recipe_index.INDEX, {**body, "query": fuzzy})
 
@@ -178,10 +194,15 @@ class RecipeIndexer(BaseService):
         self.client.refresh(recipe_index.INDEX)
         indexed = self._indexed_versions()
         with session_context() as session:
+            organizers = self._organizers(session)
             rows = session.execute(
-                sa.select(RecipeModel.id, RecipeModel.update_at).where(RecipeModel.household_id.is_not(None))
+                sa.select(RecipeModel.id, RecipeModel.update_at, RecipeModel.user_id).where(
+                    RecipeModel.household_id.is_not(None)
+                )
             )
-            stored = {id_: recipe_index.version(update_at) for id_, update_at in rows}
+            stored = {
+                id_: recipe_index.version(update_at, user_id, organizers[id_]) for id_, update_at, user_id in rows
+            }
 
         different = {id_ for id_, version in stored.items() if indexed.get(id_) != version}
         different |= indexed.keys() - stored.keys()
@@ -192,6 +213,9 @@ class RecipeIndexer(BaseService):
             self.client.refresh(recipe_index.INDEX)
         self._unsaved = set()
 
+        if not self._compared:
+            for old_index in recipe_index.OLD_INDEXES:
+                self.client.delete_index(old_index)
         if not self._compared or not self._available:
             self.logger.info(f"Recipe search uses Speir, {len(stored)} recipes")
         self._compared = True
@@ -224,7 +248,23 @@ class RecipeIndexer(BaseService):
                 )
 
     @staticmethod
-    def _records(session: Session, ids: Iterable[UUID]) -> dict[str, dict]:
+    def _organizers(session: Session, ids: Iterable[UUID] | None = None) -> defaultdict[UUID, Organizers]:
+        """The tags, categories and tools of these recipes, or of all recipes"""
+        organizers: defaultdict[UUID, Organizers] = defaultdict(Organizers)
+        for table, column, field in (
+            (recipes_to_tags, recipes_to_tags.c.tag_id, "tag_ids"),
+            (recipes_to_categories, recipes_to_categories.c.category_id, "category_ids"),
+            (recipes_to_tools, recipes_to_tools.c.tool_id, "tool_ids"),
+        ):
+            query = sa.select(table.c.recipe_id, column)
+            if ids is not None:
+                query = query.where(table.c.recipe_id.in_(ids))
+            for recipe_id, organizer_id in session.execute(query):
+                getattr(organizers[recipe_id], field).append(organizer_id)
+        return organizers
+
+    @classmethod
+    def _records(cls, session: Session, ids: Iterable[UUID]) -> dict[str, dict]:
         ingredients: defaultdict[UUID, list[str]] = defaultdict(list)
         lines = session.execute(
             sa.select(
@@ -234,14 +274,22 @@ class RecipeIndexer(BaseService):
         for recipe_id, *texts in lines:
             ingredients[recipe_id] += [text for text in dict.fromkeys(texts) if text]
 
+        organizers = cls._organizers(session, ids)
         recipes = session.execute(
             sa.select(
-                RecipeModel.id, RecipeModel.group_id, RecipeModel.update_at, RecipeModel.name, RecipeModel.description
+                RecipeModel.id,
+                RecipeModel.group_id,
+                RecipeModel.user_id,
+                RecipeModel.update_at,
+                RecipeModel.name,
+                RecipeModel.description,
             ).where(RecipeModel.id.in_(ids), RecipeModel.household_id.is_not(None))
         )
         return {
-            str(id_): recipe_index.to_record(group_id, update_at, name, description, ingredients[id_])
-            for id_, group_id, update_at, name, description in recipes
+            str(id_): recipe_index.to_record(
+                group_id, user_id, update_at, name, description, ingredients[id_], organizers[id_]
+            )
+            for id_, group_id, user_id, update_at, name, description in recipes
         }
 
 
@@ -274,19 +322,32 @@ def _collect_changed_recipes(session: Session, _flush_context: object = None, _i
     ids.discard(None)  # type: ignore[arg-type]
 
 
+def _find_organizer_statements(state: ORMExecuteState) -> None:
+    """A merge of two tags moves the recipes with one statement, which does not say which recipes"""
+    if state.statement.is_dml and getattr(state.statement, "table", None) in _ORGANIZER_TABLES:
+        state.session.info[_COMPARE] = True
+
+
 def _send_changed_recipes(session: Session) -> None:
     # The release of a savepoint also calls this, before other sessions can read the changes
-    if session.in_nested_transaction() or not (ids := session.info.pop(_CHANGED, None)):
+    if session.in_nested_transaction():
         return
-    if indexer := get_recipe_indexer():
-        indexer.recipes_changed(ids)
+    ids = session.info.pop(_CHANGED, None)
+    compare = session.info.pop(_COMPARE, False)
+    if (ids or compare) and (indexer := get_recipe_indexer()):
+        if ids:
+            indexer.recipes_changed(ids)
+        if compare:
+            indexer.request_compare()
 
 
 def _forget_changed_recipes(session: Session) -> None:
     if not session.in_nested_transaction():
         session.info.pop(_CHANGED, None)
+        session.info.pop(_COMPARE, None)
 
 
+event.listen(Session, "do_orm_execute", _find_organizer_statements)
 event.listen(Session, "after_flush", _collect_changed_recipes)
 event.listen(Session, "after_commit", _send_changed_recipes)
 event.listen(Session, "after_rollback", _forget_changed_recipes)
