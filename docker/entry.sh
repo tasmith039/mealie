@@ -11,6 +11,30 @@ add_user() {
     usermod -o -u "$PUID" abc
 }
 
+# Make the user the owner of everything in /app. The data folder can hold hundreds of thousands of files
+# (recipe photos), and going through all of them takes minutes on a slow disk. So startup only waits for
+# that when the folder or something directly in it has another owner: a new install, a changed PUID or
+# PGID, or a pass that was interrupted (chown -R does a folder's contents before the folder itself).
+# Otherwise the rest is checked in the background, once the app is up and a booting server has settled.
+fix_ownership() {
+    find /app -path /app/data -prune -o -exec chown -h "$PUID:$PGID" {} +
+
+    if [ -n "$(find /app/data -maxdepth 1 \( ! -uid "$PUID" -o ! -gid "$PGID" \) -print -quit)" ]; then
+        echo "Changing the owner of /app/data to $PUID:$PGID, this can take a while"
+        chown -R "$PUID:$PGID" /app/data
+    else
+        fix_ownership_later &
+    fi
+}
+
+# Runs as root next to the app, so -execdir and -h: a folder swapped for a symlink meanwhile isn't followed.
+fix_ownership_later() {
+    sleep 600
+    ionice -c 3 nice -n 19 find /app/data \( ! -uid "$PUID" -o ! -gid "$PGID" \) \
+        -execdir chown -h "$PUID:$PGID" {} +
+    echo "Checked the owner of everything in /app/data"
+}
+
 change_user() {
     if [ "$(id -u)" = $PUID ]; then
         echo "
@@ -20,7 +44,7 @@ change_user() {
     elif [ "$(id -u)" = "0" ]; then
         # If container is started as root then create a new user and switch to it
         add_user
-        chown -R $PUID:$PGID /app
+        fix_ownership
 
         echo "Switching to dedicated user"
         exec gosu $PUID "$BASH_SOURCE" "$@"
